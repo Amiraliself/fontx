@@ -1,13 +1,16 @@
 name: Build APK
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: build
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      KEY_PASS: ${{ secrets.KEY_PASS }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -18,33 +21,27 @@ jobs:
         with:
           gradle-version: "8.9"
       - name: Prepare signing key
-        env:
-          KEY_PASS: ${{ secrets.KEY_PASS }}
         run: |
-          if [ -n "$KEY_PASS" ] && [ -f signing/release.jks.enc ]; then
-            openssl enc -d -aes-256-cbc -pbkdf2 -in signing/release.jks.enc -out "$RUNNER_TEMP/release.jks" -pass env:KEY_PASS
-            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-            echo "Signing with release key"
-          else
-            echo "No release key found; building debug APK"
+          if [ -z "$KEY_PASS" ]; then echo "ERROR: Secret KEY_PASS is not set"; exit 1; fi
+          if [ ! -f signing/release.jks.enc ]; then
+            mkdir -p signing
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storetype PKCS12 -alias fontx -keyalg RSA -keysize 2048 -validity 10000 -storepass "$KEY_PASS" -keypass "$KEY_PASS" -dname "CN=FontX, O=FontX, C=IR"
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/release.jks" -out signing/release.jks.enc -pass env:KEY_PASS
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add signing/release.jks.enc
+            git commit -m "Add encrypted signing key"
+            git push
           fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -in signing/release.jks.enc -out "$RUNNER_TEMP/release.jks.dec" -pass env:KEY_PASS || { echo "ERROR: KEY_PASS does not match the saved key. Delete signing/release.jks.enc and run again."; exit 1; }
+          mv "$RUNNER_TEMP/release.jks.dec" "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
       - name: Build
-        env:
-          KEY_PASS: ${{ secrets.KEY_PASS }}
-        run: |
-          if [ -n "$KEYSTORE_FILE" ]; then
-            gradle assembleRelease --no-daemon --stacktrace
-          else
-            gradle assembleDebug --no-daemon --stacktrace
-          fi
+        run: gradle assembleRelease --no-daemon --stacktrace
       - name: Collect APK
         run: |
           mkdir -p out
-          if [ -n "$KEYSTORE_FILE" ]; then
-            cp app/build/outputs/apk/release/*.apk out/
-          else
-            cp app/build/outputs/apk/debug/*.apk out/
-          fi
+          cp app/build/outputs/apk/release/*.apk out/
       - uses: actions/upload-artifact@v4
         with:
           name: FontX-apk
